@@ -1,0 +1,46 @@
+# Keeps the Supabase free-tier project from being paused for inactivity.
+# Calls the public REST API every 2 days with the same public anon key the Extranet page uses.
+name: Supabase keep-alive
+
+on:
+  schedule:
+    - cron: '17 3 */2 * *'   # 03:17 UTC every 2nd day (10:17 Bangkok)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ping database API
+        run: |
+          KEY=$(grep -o "SB_KEY\s*=\s*'[^']*'" index.html | head -1 | sed "s/.*'\(.*\)'/\1/")
+          URL=$(grep -o "SB_URL\s*=\s*'[^']*'" index.html | head -1 | sed "s/.*'\(.*\)'/\1/")
+          test -n "$KEY" && test -n "$URL" || { echo "Could not read SB_URL/SB_KEY from index.html"; exit 1; }
+          for i in 1 2 3; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -m 30 "$URL/rest/v1/cf_companies?select=id&limit=1" -H "apikey: $KEY" -H "Authorization: Bearer $KEY" || echo 000)
+            echo "attempt $i: HTTP $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 20
+          done
+          echo "::error::Database did not answer (last HTTP $code) - it may be paused. Restore it in the Supabase dashboard."
+          exit 1
+
+      # GitHub turns off scheduled workflows in public repos after 60 days with no activity.
+      # A tiny commit on a side branch (not main, so the website is not redeployed) keeps this running.
+      - name: Keep schedule active
+        run: |
+          git config user.name "keepalive-bot"
+          git config user.email "keepalive-bot@users.noreply.github.com"
+          git fetch origin keepalive || true
+          if git show-ref --verify --quiet refs/remotes/origin/keepalive; then git checkout -B keepalive origin/keepalive; else git checkout --orphan keepalive && git rm -rf --quiet . ; fi
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > last-ping.txt
+          git add last-ping.txt
+          git commit -m "keepalive $(date -u +%F)"
+          git push origin keepalive
